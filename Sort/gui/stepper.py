@@ -2,12 +2,16 @@
 stepper.py — Step generator for BusLine sort visualizations.
 
 Mirrors the exact C logic from sort_bus_lines.c to produce a list of Step
-snapshots that the GUI can replay frame-by-frame.
+snapshots that the GUI can replay frame-by-frame. Supports sorting by any
+BusLine attribute ("name", "distance", "duration", "frequency") in both
+Bubble Sort and Quick Sort.
 """
 
 from dataclasses import dataclass, field
-from typing import Optional
 import copy
+
+
+VALID_SORT_TYPES = ("name", "distance", "duration", "frequency")
 
 
 # ---------------------------------------------------------------------------
@@ -34,6 +38,7 @@ class Step:
     active_range: tuple  # (start_idx, end_idx) of current recursive call
     description: str
     pivot_idx: int       # -1 if not applicable
+    settled: set = field(default_factory=set)  # indices known to be in final sorted place
 
 
 # ---------------------------------------------------------------------------
@@ -41,11 +46,18 @@ class Step:
 # ---------------------------------------------------------------------------
 
 def _snapshot(arr):
-    """Return a deep-copy snapshot of arr."""
+    """Return a shallow-copy snapshot of BusLineData items in arr."""
     return [copy.copy(x) for x in arr]
 
 
-def _get_field(line: BusLineData, sort_type: str) -> int:
+def _validate_sort_type(sort_type: str) -> None:
+    if sort_type not in VALID_SORT_TYPES:
+        raise ValueError(f"Unknown sort_type: {sort_type!r}")
+
+
+def _get_field(line: BusLineData, sort_type: str):
+    if sort_type == "name":
+        return line.name
     if sort_type == "distance":
         return line.distance
     if sort_type == "duration":
@@ -55,38 +67,88 @@ def _get_field(line: BusLineData, sort_type: str) -> int:
     raise ValueError(f"Unknown sort_type: {sort_type!r}")
 
 
+def _format_val(line: BusLineData, sort_type: str) -> str:
+    if sort_type == "name":
+        return repr(line.name)
+    if sort_type == "distance":
+        return f"{line.distance} km"
+    if sort_type == "duration":
+        return f"{line.duration} m"
+    if sort_type == "frequency":
+        return f"{line.frequency}/h"
+    raise ValueError(f"Unknown sort_type: {sort_type!r}")
+
+
+def _addr(idx: int) -> str:
+    return f"0x{0x1000 + idx * 0x40:04X}"
+
+
 # ---------------------------------------------------------------------------
 # Bubble sort step generator
 # ---------------------------------------------------------------------------
 
-def bubble_sort_steps(lines: list) -> list:
+def bubble_sort_steps(lines: list, sort_type: str = "name") -> list:
     """
-    Mimics bus_bubble_sort (recursive, sorts by name) but generates Step
-    objects instead of modifying the array in-place.
+    Mimics bus_bubble_sort (recursive) and generates Step snapshots.
 
-    The C recursion is simulated with an explicit stack of (start, end) index
-    pairs so that the step list is built in the same order the C function
-    would visit elements.
+    Supports all four attributes ("name", "distance", "duration", "frequency").
+    When sort_type == "name", matches C's `strcmp(left->name, right->name) >= 0`.
     """
-    arr = [copy.copy(x) for x in lines]
-    steps = []
+    _validate_sort_type(sort_type)
 
-    # Stack holds (start_idx, end_idx) for each pending recursive call.
-    # We push end-1 AFTER each pass, mirroring the tail-call structure.
-    stack = []
+    arr = _snapshot(lines)
     n = len(arr)
-    if n >= 2:
-        stack.append((0, n - 1))
+
+    if n == 0:
+        return [Step(
+            array=[],
+            pointers={},
+            highlight=set(),
+            active_range=(0, 0),
+            description="No bus lines to sort.",
+            pivot_idx=-1,
+            settled=set(),
+        )]
+
+    if n == 1:
+        return [Step(
+            array=_snapshot(arr),
+            pointers={},
+            highlight=set(),
+            active_range=(0, 0),
+            description=f"Single element — already sorted by {sort_type}.",
+            pivot_idx=-1,
+            settled={0},
+        )]
+
+    steps = [Step(
+        array=_snapshot(arr),
+        pointers={"start": 0, "end": n - 1},
+        highlight=set(),
+        active_range=(0, n - 1),
+        description=f"Ready to run Recursive Bubble Sort by {sort_type} on {n} bus lines.",
+        pivot_idx=-1,
+        settled=set(),
+    )]
+
+    settled = set()
+    stack = [(0, n - 1)]
 
     while stack:
         start, end = stack.pop()
 
-        # ---- one pass: left=start..end-1, right=start+1..end ----
+        if start >= end:
+            settled.add(start)
+            continue
+
         left = start
         right = start + 1
 
         while right <= end:
-            # Step BEFORE comparison
+            left_val = _get_field(arr[left], sort_type)
+            right_val = _get_field(arr[right], sort_type)
+            should_swap = (left_val >= right_val) if sort_type == "name" else (left_val > right_val)
+
             steps.append(Step(
                 array=_snapshot(arr),
                 pointers={
@@ -98,16 +160,15 @@ def bubble_sort_steps(lines: list) -> list:
                 highlight=set(),
                 active_range=(start, end),
                 description=(
-                    f"Comparing [{left}] {arr[left].name!r} (0x{0x1000+left*0x40:04X}) "
-                    f"vs [{right}] {arr[right].name!r} (0x{0x1000+right*0x40:04X}) | "
-                    f"pointers: start=0x{0x1000+start*0x40:04X}, end=0x{0x1000+end*0x40:04X}, "
-                    f"j=0x{0x1000+left*0x40:04X}, j+1=0x{0x1000+right*0x40:04X}"
+                    f"Compare [{left}] {arr[left].name} ({sort_type}={_format_val(arr[left], sort_type)}) "
+                    f"vs [{right}] {arr[right].name} ({sort_type}={_format_val(arr[right], sort_type)}) — "
+                    f"{'SWAP needed' if should_swap else 'in order'}"
                 ),
                 pivot_idx=-1,
+                settled=set(settled),
             ))
 
-            if arr[left].name >= arr[right].name:
-                # swap
+            if should_swap:
                 arr[left], arr[right] = arr[right], arr[left]
                 steps.append(Step(
                     array=_snapshot(arr),
@@ -120,42 +181,46 @@ def bubble_sort_steps(lines: list) -> list:
                     highlight={left, right},
                     active_range=(start, end),
                     description=(
-                        f"Swapped *j [{left}] ↔ *(j+1) [{right}]: "
-                        f"{arr[left].name!r} ↔ {arr[right].name!r}"
+                        f"Swapped [{left}] {_format_val(arr[left], sort_type)} ↔ "
+                        f"[{right}] {_format_val(arr[right], sort_type)}"
                     ),
                     pivot_idx=-1,
+                    settled=set(settled),
                 ))
 
             right += 1
             left += 1
 
-        # Step showing the shrunk range (end of this pass)
+        settled.add(end)
+        if end - 1 == start:
+            settled.add(start)
+
         steps.append(Step(
             array=_snapshot(arr),
             pointers={"start": start, "end": max(start, end - 1)},
             highlight=set(),
-            active_range=(start, end - 1) if end > start else (start, start),
+            active_range=(start, max(start, end - 1)),
             description=(
-                f"Pass complete — largest element settled at [{end}]. "
-                f"Recursing on range [start..end-1] (end shrinks to 0x{0x1000+max(start, end-1)*0x40:04X})"
-                if start < end
-                else f"Range [{start}..{end}] is a single element, done."
+                f"Pass complete — [{end}] {arr[end].name} ({_format_val(arr[end], sort_type)}) "
+                f"locked in place. Recursing on [{start}..{end - 1}]."
+                if end - 1 > start
+                else f"Pass complete — remaining element [{start}] locked in place."
             ),
             pivot_idx=-1,
+            settled=set(settled),
         ))
 
-        # Push the smaller sub-problem (mirrors: if start < end → recurse)
-        if start < end:
+        if start < end - 1:
             stack.append((start, end - 1))
 
-    # Final "sorted" step
     steps.append(Step(
         array=_snapshot(arr),
         pointers={},
         highlight=set(),
-        active_range=(0, len(arr) - 1),
-        description="Array fully sorted (bubble sort complete).",
+        active_range=(0, n - 1),
+        description=f"Array fully sorted by {sort_type} (Bubble Sort complete).",
         pivot_idx=-1,
+        settled=set(range(n)),
     ))
 
     return steps
@@ -165,63 +230,74 @@ def bubble_sort_steps(lines: list) -> list:
 # Quick sort step generator
 # ---------------------------------------------------------------------------
 
-def quick_sort_steps(lines: list, sort_type: str) -> list:
+def quick_sort_steps(lines: list, sort_type: str = "distance") -> list:
     """
-    Mimics bus_quick_sort + partition exactly, generating Step objects.
+    Mimics bus_quick_sort + partition exactly, generating Step snapshots.
 
-    sort_type: "distance" | "duration" | "frequency"
-    (name sorting is not supported by quick_sort per the C code.)
+    Supports all four attributes ("name", "distance", "duration", "frequency").
     """
-    if sort_type == "name":
-        # Fallback: treat as unsupported, return a single info step.
-        return [Step(
-            array=_snapshot(lines),
-            pointers={},
-            highlight=set(),
-            active_range=(0, max(len(lines) - 1, 0)),
-            description="Quick sort does not support sorting by name (C limitation).",
-            pivot_idx=-1,
-        )]
+    _validate_sort_type(sort_type)
 
-    arr = [copy.copy(x) for x in lines]
-    steps = []
+    arr = _snapshot(lines)
     n = len(arr)
 
-    if n < 2:
-        steps.append(Step(
+    if n == 0:
+        return [Step(
+            array=[],
+            pointers={},
+            highlight=set(),
+            active_range=(0, 0),
+            description="No bus lines to sort.",
+            pivot_idx=-1,
+            settled=set(),
+        )]
+
+    if n == 1:
+        return [Step(
             array=_snapshot(arr),
             pointers={},
             highlight=set(),
-            active_range=(0, max(n - 1, 0)),
-            description="Array has fewer than 2 elements — already sorted.",
+            active_range=(0, 0),
+            description=f"Single element — already sorted by {sort_type}.",
             pivot_idx=-1,
-        ))
-        return steps
+            settled={0},
+        )]
 
-    # Explicit stack: each entry is (start_idx, end_idx)
+    steps = [Step(
+        array=_snapshot(arr),
+        pointers={"start": 0, "end": n - 1},
+        highlight=set(),
+        active_range=(0, n - 1),
+        description=f"Ready to run Quick Sort (Lomuto Partition) by {sort_type} on {n} bus lines.",
+        pivot_idx=-1,
+        settled=set(),
+    )]
+
+    settled = set()
     stack = [(0, n - 1)]
 
     while stack:
         start, end = stack.pop()
 
         if start >= end:
-            continue  # base case: start < end required
+            if 0 <= start < n:
+                settled.add(start)
+            continue
 
-        # ---- partition(start, end, sort_type) ----
         pivot_val = _get_field(arr[end], sort_type)
-        pivot_name = arr[end].name
+        pivot_str = _format_val(arr[end], sort_type)
 
-        # Initial partition step
         steps.append(Step(
             array=_snapshot(arr),
             pointers={"start": start, "end": end, "i": start, "j": start, "pivot": end},
             highlight=set(),
             active_range=(start, end),
             description=(
-                f"Partition [{start}..{end}]: pivot = *end = {arr[end].name!r} "
-                f"({sort_type}={pivot_val}) at 0x{0x1000+end*0x40:04X}"
+                f"Partition [{start}..{end}]: pivot = *end = {arr[end].name} "
+                f"({sort_type}={pivot_str}) at {_addr(end)}"
             ),
             pivot_idx=end,
+            settled=set(settled),
         ))
 
         i = start
@@ -229,69 +305,78 @@ def quick_sort_steps(lines: list, sort_type: str) -> list:
 
         while j < end:
             j_val = _get_field(arr[j], sort_type)
+            j_str = _format_val(arr[j], sort_type)
+            take = j_val <= pivot_val
 
-            # Step before comparison
             steps.append(Step(
                 array=_snapshot(arr),
                 pointers={"start": start, "end": end, "i": i, "j": j, "pivot": end},
                 highlight=set(),
                 active_range=(start, end),
                 description=(
-                    f"j=[{j}] (0x{0x1000+j*0x40:04X}) {arr[j].name!r} ({sort_type}={j_val}) "
-                    f"{'<=' if j_val <= pivot_val else '>'} "
-                    f"pivot={pivot_val} — {'SWAP with i=' + str(i) if j_val <= pivot_val else 'no swap'}"
+                    f"j=[{j}] {arr[j].name} ({sort_type}={j_str}) "
+                    f"{'<=' if take else '>'} pivot ({pivot_str}) — "
+                    f"{f'SWAP i=[{i}] ↔ j=[{j}]' if take and i != j else ('stay & i++' if take else 'no swap')}"
                 ),
                 pivot_idx=end,
+                settled=set(settled),
             ))
 
-            if j_val <= pivot_val:
-                # swap i and j
+            if take:
                 arr[i], arr[j] = arr[j], arr[i]
+                hl = {i, j} if i != j else {i}
                 steps.append(Step(
                     array=_snapshot(arr),
                     pointers={"start": start, "end": end, "i": i, "j": j, "pivot": end},
-                    highlight={i, j},
+                    highlight=hl,
                     active_range=(start, end),
                     description=(
-                        f"Swapped i=[{i}] ↔ j=[{j}], then i++ → i={i + 1}"
+                        f"Swapped i=[{i}] ↔ j=[{j}], advancing i → {i + 1}"
+                        if i != j
+                        else f"Element [{i}] <= pivot (i == j, stays in place), advancing i → {i + 1}"
                     ),
                     pivot_idx=end,
+                    settled=set(settled),
                 ))
                 i += 1
 
             j += 1
 
-        # Place pivot: swap i ↔ end
+        # Place pivot at index i
         arr[i], arr[end] = arr[end], arr[i]
+        settled.add(i)
+        if start == i - 1:
+            settled.add(start)
+        if i + 1 == end:
+            settled.add(end)
+
+        pivot_hl = {i, end} if i != end else {i}
         steps.append(Step(
             array=_snapshot(arr),
             pointers={"start": start, "end": end, "pivot": i, "i": i},
-            highlight={i, end},
+            highlight=pivot_hl,
             active_range=(start, end),
             description=(
-                f"Pivot placed at [{i}] (0x{0x1000+i*0x40:04X}): {arr[i].name!r} — "
-                f"partition returns 0x{0x1000+i*0x40:04X}"
+                f"Pivot {arr[i].name} ({sort_type}={_format_val(arr[i], sort_type)}) "
+                f"placed at [{i}] ({_addr(i)}) — locked in final position."
             ),
             pivot_idx=i,
+            settled=set(settled),
         ))
 
-        # Push sub-problems in reverse order so left is processed first
-        # Mirrors: if next+1 < end → push(next+1, end)
-        #          if start < next → push(start, next-1)
-        # Push right first (processed second), then left (processed first).
         if i + 1 < end:
             stack.append((i + 1, end))
-        if start < i:
+        if start < i - 1:
             stack.append((start, i - 1))
 
-    # Final sorted step
     steps.append(Step(
         array=_snapshot(arr),
         pointers={},
         highlight=set(),
         active_range=(0, n - 1),
-        description=f"Array fully sorted by {sort_type} (quick sort complete).",
+        description=f"Array fully sorted by {sort_type} (Quick Sort complete).",
         pivot_idx=-1,
+        settled=set(range(n)),
     ))
 
     return steps

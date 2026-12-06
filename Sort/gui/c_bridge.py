@@ -88,12 +88,27 @@ _compile()
 # Conversion helpers
 # ---------------------------------------------------------------------------
 
+def _encode_name_20(name: str) -> bytes:
+    """Encode name to UTF-8 capped at 20 bytes without splitting multi-byte chars."""
+    raw = name.encode("utf-8")
+    if len(raw) <= 20:
+        return raw
+    trimmed = raw[:20]
+    while trimmed:
+        try:
+            trimmed.decode("utf-8")
+            return trimmed
+        except UnicodeDecodeError:
+            trimmed = trimmed[:-1]
+    return b""
+
+
 def _to_c_array(lines: list) -> ctypes.Array:
     """Convert list[BusLineData] to a ctypes array of BusLineC."""
     ArrayType = BusLineC * len(lines)
     c_arr = ArrayType()
     for i, ln in enumerate(lines):
-        c_arr[i].name = ln.name.encode("utf-8")[:20]
+        c_arr[i].name = _encode_name_20(ln.name)
         c_arr[i].distance = ln.distance
         c_arr[i].duration = ln.duration
         c_arr[i].frequency = ln.frequency
@@ -105,7 +120,7 @@ def _from_c_array(c_arr, n: int) -> list:
     result = []
     for i in range(n):
         result.append(BusLineData(
-            name=c_arr[i].name.decode("utf-8"),
+            name=c_arr[i].name.decode("utf-8", errors="replace"),
             distance=c_arr[i].distance,
             duration=c_arr[i].duration,
             frequency=c_arr[i].frequency,
